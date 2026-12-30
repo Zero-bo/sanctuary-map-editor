@@ -18,6 +18,7 @@ public sealed unsafe class InstancedBatchRenderer : IDisposable
 	const uint PerInstance = 0x80000000u;
 	const int HeaderBytes = 64;
 	const int MatrixBytes = 48; // float3x4
+	const int DataBytes = 16; // float4
 
 	sealed class Entry
 	{
@@ -39,6 +40,7 @@ public sealed unsafe class InstancedBatchRenderer : IDisposable
 	static readonly int ObjectToWorld = Shader.PropertyToID("unity_ObjectToWorld");
 	static readonly int WorldToObject = Shader.PropertyToID("unity_WorldToObject");
 	static readonly int PreviousM = Shader.PropertyToID("unity_MatrixPreviousM");
+	static readonly int InstanceData0 = Shader.PropertyToID("_InstanceData0"), InstanceData1 = Shader.PropertyToID("_InstanceData1");
 	static readonly int PreviousMI = Shader.PropertyToID("unity_MatrixPreviousMI");
 
 	/// Off: nothing is drawn (the editor's props toggle).
@@ -73,8 +75,11 @@ public sealed unsafe class InstancedBatchRenderer : IDisposable
 		return h;
 	}
 
-	/// Replaces every instance of an entry.
-	public void SetInstances(int handle, IReadOnlyList<Matrix4x4> matrices)
+	/// Replaces every instance of an entry. `data0` and `data1` are the two
+	/// values the game's renderer hands its shaders with each instance (for the
+	/// unit shader: the army's colour, and its build progress and wreckage);
+	/// here every instance of the entry gets the same.
+	public void SetInstances(int handle, IReadOnlyList<Matrix4x4> matrices, Vector4? data0 = null, Vector4 data1 = default)
 	{
 		if (!entries.TryGetValue(handle, out var e)) return;
 		int n = matrices.Count;
@@ -85,9 +90,10 @@ public sealed unsafe class InstancedBatchRenderer : IDisposable
 		if (n == 0) return;
 
 		int o2w = HeaderBytes, w2o = HeaderBytes + n * MatrixBytes;
-		int bytes = w2o + n * MatrixBytes;
-		var data = new NativeArray<byte>(bytes, Allocator.Temp, NativeArrayOptions.ClearMemory);
-		byte* p = (byte*)data.GetUnsafePtr();
+		int data = w2o + n * MatrixBytes;
+		int bytes = data + (data0.HasValue ? n * 2 * DataBytes : 0);
+		var raw = new NativeArray<byte>(bytes, Allocator.Temp, NativeArrayOptions.ClearMemory);
+		byte* p = (byte*)raw.GetUnsafePtr();
 		for (int i = 0; i < n; i++)
 		{
 			float4x4 m = matrices[i];
@@ -97,15 +103,26 @@ public sealed unsafe class InstancedBatchRenderer : IDisposable
 			UnsafeUtility.CopyStructureToPtr(ref a, p + o2w + i * MatrixBytes);
 			UnsafeUtility.CopyStructureToPtr(ref b, p + w2o + i * MatrixBytes);
 		}
+		if (data0.HasValue)
+			for (int i = 0; i < n; i++)
+			{
+				*(Vector4*)(p + data + i * DataBytes) = data0.Value;
+				*(Vector4*)(p + data + (n + i) * DataBytes) = data1;
+			}
 		e.buffer = new GraphicsBuffer(GraphicsBuffer.Target.Raw, bytes / 4, 4);
-		e.buffer.SetData(data);
-		data.Dispose();
+		e.buffer.SetData(raw);
+		raw.Dispose();
 
-		var md = new NativeArray<MetadataValue>(4, Allocator.Temp);
+		var md = new NativeArray<MetadataValue>(data0.HasValue ? 6 : 4, Allocator.Temp);
 		md[0] = new MetadataValue { NameID = ObjectToWorld, Value = PerInstance | (uint)o2w };
 		md[1] = new MetadataValue { NameID = WorldToObject, Value = PerInstance | (uint)w2o };
 		md[2] = new MetadataValue { NameID = PreviousM, Value = PerInstance | (uint)o2w };
 		md[3] = new MetadataValue { NameID = PreviousMI, Value = PerInstance | (uint)w2o };
+		if (data0.HasValue)
+		{
+			md[4] = new MetadataValue { NameID = InstanceData0, Value = PerInstance | (uint)data };
+			md[5] = new MetadataValue { NameID = InstanceData1, Value = PerInstance | (uint)(data + n * DataBytes) };
+		}
 		e.batch = brg.AddBatch(md, e.buffer.bufferHandle);
 		e.hasBatch = true;
 		md.Dispose();

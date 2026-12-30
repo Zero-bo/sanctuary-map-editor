@@ -2,7 +2,7 @@
 //   top bar     menus at the left, the open map's name in the middle, the
 //               view toggles (SanctuaryToolbar) at the right
 //   rail        one icon per tool: Map, Terrain, Textures, Markers, then
-//               Props and Generate (the IMGUI windows)
+//               Props, Units, Sculpt and Generate (the IMGUI windows)
 //   inspector   the active tool's panel under a title, docked by the rail
 //   status bar  cursor position, map size, history, saved or not, version
 // The old tab buttons stay in the scene, hidden; the rail calls the same
@@ -204,6 +204,7 @@ namespace Sanctuary
 			Fill(sep, T.Border).raycastTarget = false;
 			y += 10;
 			Add("Props", T.Icon.Props, SanctuaryPropsPanel.Toggle, () => SanctuaryPropsPanel.IsOpen, "Props: trees and rocks");
+			Add("Units", T.Icon.Units, SanctuaryUnitsPanel.Toggle, () => SanctuaryUnitsPanel.IsOpen, "Units: buildings the map's script places, every unit, textures");
 			Add("Sculpt", T.Icon.Sculpt, SanctuarySculptPanel.Toggle, () => SanctuarySculptPanel.IsOpen, "Sculpt: stamps, splines, paint, erosion");
 			Add("Generate", T.Icon.Spark, SanctuaryGeneratorPanel.Toggle, () => SanctuaryGeneratorPanel.IsOpen, "Generate a map");
 

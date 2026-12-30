@@ -4,6 +4,11 @@
 
 Maps can't place wrecks yet: the game has nowhere in a map to read them from.
 
+- Scripts can: `lua/maps/<map>/script.lua` calls `CreateUnit` and
+  `CreateWreckage`, and the Units panel shows what it places (2026-12-29).
+  Still to do: placing and moving buildings in the editor and writing the
+  script from that. A map can also ship its own prop blueprints as
+  `lua/maps/<map>/<id>.santp` (Khepri does).
 - `RunMapSetup` (`common/mapUtils.lua`) only spawns `props`, each through
   `ReadPropBlueprint(path)`. That reads a file from disk, and the game only
   caches files from `engine/lua`, `.sanmap` files and its own bundles

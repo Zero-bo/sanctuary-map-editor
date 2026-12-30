@@ -39,6 +39,10 @@ namespace Sanctuary
 			return null;
 		}
 
+		/// The key for a unit's thumbnail, in place of a prop's blueprint path.
+		public static string UnitKey(string id) => UnitPrefix + id;
+		const string UnitPrefix = "unit:";
+
 		public static bool Failed(string blueprintPath) => failed.Contains(blueprintPath);
 
 		/// Asks for the newest requests first (the rows on screen now).
@@ -62,7 +66,15 @@ namespace Sanctuary
 
 		bool Render(string bp)
 		{
-			if (!SanctuaryProps.Assets(bp, out var mesh, out var material)) return false;
+			Mesh mesh;
+			Material material;
+			if (bp.StartsWith(UnitPrefix))
+			{
+				var unit = SanctuaryUnitCatalog.GetModel(bp.Substring(UnitPrefix.Length));
+				mesh = unit.Mesh; material = unit.Material;
+				if (mesh == null || material == null) return false;
+			}
+			else if (!SanctuaryProps.Assets(bp, out mesh, out material)) return false;
 			Setup();
 
 			var rt = new RenderTexture(Px, Px, 24, RenderTextureFormat.ARGB32) { name = "prop preview", antiAliasing = 1 };

@@ -72,6 +72,9 @@ What you can edit:
   - **Delete** removes the selected markers.
 - **Playable area:** Map tab > Areas. Type the edges, or drag a rectangle on
   the map.
+- **Units (view only):** the **Units** icon on the left rail shows the buildings
+  and units the map's Lua script places, every unit in the game, and the ground
+  textures, including those a map brings itself.
 - **Props:** the **Props** icon on the left rail.
   - **Paint** and **Erase** work inside the brush circle. `[` and `]` resize
     it.

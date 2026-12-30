@@ -41,6 +41,8 @@ namespace Sanctuary
 		{
 			SanctuaryProps.Clear();
 			SanctuaryPropsPanel.Close();
+			SanctuaryUnits.Clear();
+			SanctuaryUnitsPanel.Close();
 			SanctuarySculpt.DropPreview();
 			SanctuarySculptPanel.Close();
 			Folder = null;
@@ -140,6 +142,7 @@ namespace Sanctuary
 			Folder = folder;
 			Size = res - 1;
 			SanctuaryShell.MarkSaved();
+			SanGamedata.AddContentOf(SanctuaryMapScript.MapEngineDir());
 
 			parser.FolderName = folder.FolderName;
 			parser.ScenarioFileName = folder.FolderName;
@@ -270,6 +273,8 @@ namespace Sanctuary
 			yield return null;
 			SanctuaryProps.LoadFromMap(m);
 			SanctuaryPropsPanel.Ensure();
+			SanctuaryUnits.Load();
+			SanctuaryUnitsPanel.Ensure();
 			SanctuarySculptPanel.Ensure();
 			SanctuaryToolbar.Ensure();
 

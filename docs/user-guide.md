@@ -46,7 +46,7 @@ through Steam. If it can't, set the game folder in **Edit > Preferences**.
 ## The left rail
 
 Each icon opens a tool. Map, Terrain, Textures and Markers open in the panel
-beside the rail; Props, Sculpt and Generate open as windows.
+beside the rail; Props, Units, Sculpt and Generate open as windows.
 
 ### Map
 
@@ -123,6 +123,34 @@ Trees, rocks and so on.
 While a props tool is on, the terrain and texture brushes stay out of the
 way. Picking another tool on the rail turns the props tool off.
 
+### Units
+
+Shows the buildings and units a map's Lua script places at the start of a
+match, with the game's models and army colours. It's a view: the editor
+doesn't change the script or save the buildings in the map. They do show in the
+preview picture a save makes, unless you switch them off here.
+
+- **This map:** everything the script places, by army, and whether that army
+  is hostile, neutral or allied to the players. Click a row to go to each one
+  in turn. Point at a building on the map to see its name. If the script has
+  an error, it's shown here with its line.
+- **All units:** every unit with a model, its size, its id to copy, and
+  whether the game's own list calls it finished.
+- **Textures:** the game's ground textures and any a map brings itself, with
+  the path a map names them by.
+
+Opening Units puts the terrain or texture brush away, so clicking around on
+the map changes nothing.
+
+The script is `engine/lua/maps/<map>/script.lua`, found by the name of the
+`.sanmap` file. For a map pack that isn't installed, the editor looks in the
+pack's own `lua` folder first, then in the game's. Save the script in a text
+editor and the map shows the change within a second or two. The game itself
+reads scripts when it starts.
+
+What it can't show: anything the script does later in the match (after a
+wait, or when something happens), and the commanders. Scripts run cut off from
+your files, and one that never ends is stopped.
 ### Sculpt
 
 Shapes the ground a piece at a time. It has six tabs.

@@ -10,6 +10,14 @@
 //    bundle are GPU-only, so LoadTexture hands back a readable RGBA32 copy
 //    (the terrain arrays and the tint bake read pixels).
 //
+// Beside Gamedata/Sanctuary there can be other content folders, from maps
+// that bring their own models and textures: Gamedata/<name>/Windows, whose
+// assets are "Assets/Content/<name>/<game path>". The game looks names up in
+// all of them. Read here: those of the installed game, those beside the open
+// map (a map pack not installed yet), and those inside installed mods
+// (SanctuaryMods/<mod>/Gamedata), which never replace a game file here
+// because a mod is only on when the lobby says so.
+//
 // Both are indexed by path without extension. The game's texture lookup
 // ignores the extension a map names (the packs held "..._albedo.dds" where a
 // map names "..._albedo.tga"), so texture lookups try every image extension.
@@ -17,6 +25,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using ICSharpCode.SharpZipLib.Zip;
 using Sanctuary.MapFormat;
 using UnityEngine;
@@ -40,17 +49,19 @@ namespace Sanctuary
 		{
 			public string File;
 			public string[] Dependencies; // bundle names as the manifest gives them ("sanctuary/shared.bundle")
+			public string Root; // the platform folder it is under ("Gamedata/Sanctuary/Windows")
 			public AssetBundle Loaded;
 			public bool Failed;
 		}
 
-		const string BundleAssetPrefix = "Assets/Content/Sanctuary/";
+		const string BundleAssetPrefix = "Assets/Content/";
 
 		// key: path without extension (case ignored) -> lower-case extension -> entry
 		static Dictionary<string, Dictionary<string, Entry>> index;
 		static readonly List<ZipFile> open = new List<ZipFile>();
 		static readonly Dictionary<string, Bundle> bundles = new Dictionary<string, Bundle>(StringComparer.OrdinalIgnoreCase);
-		static string bundleRoot;
+		static readonly Dictionary<string, string> bundleRoots = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase); // content folder name -> platform folder
+		static readonly HashSet<string> contentFolders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 		static readonly Dictionary<string, Texture2D> textureCache = new Dictionary<string, Texture2D>(StringComparer.OrdinalIgnoreCase);
 
 		public static int EntryCount { get; private set; }
@@ -84,8 +95,34 @@ namespace Sanctuary
 			}
 			GameAssets.Loader = LoadGameAsset;
 			int packEntries = EntryCount;
-			IndexBundles(dir);
+			// One spelling for every path: bundles are looked up by file name, and a
+			// folder set with forward slashes gave names that never matched.
+			dir = Path.GetFullPath(dir);
+			// The first to name an asset keeps it: a map's folder can replace a game file.
+			foreach (var content in ContentFolders(dir).OrderBy(c => Path.GetFileName(c).Equals("Sanctuary", StringComparison.OrdinalIgnoreCase) ? 1 : 0))
+				IndexBundles(content);
+			string mods = Path.Combine(SanctuaryPaths.EngineDir, "SanctuaryMods");
+			if (Directory.Exists(mods))
+				foreach (var mod in Directory.GetDirectories(mods))
+					foreach (var content in ContentFolders(Path.GetFullPath(Path.Combine(mod, "Gamedata")))) IndexBundles(content);
 			Debug.Log($"Sanctuary gamedata: {packEntries} files from {open.Count} packs, {EntryCount - packEntries} assets from {bundles.Count} bundles, in {dir}");
+		}
+
+		static string[] ContentFolders(string gamedata)
+		{
+			try { return Directory.Exists(gamedata) ? Directory.GetDirectories(gamedata) : new string[0]; }
+			catch (Exception ex) { Debug.LogError("Cannot list " + gamedata + "\n" + ex); return new string[0]; }
+		}
+
+		/// Adds the content folders of a map pack that isn't installed (its
+		/// "engine" folder), so its maps show their own models and textures.
+		public static void AddContentOf(string engineDir)
+		{
+			EnsureLoaded();
+			if (engineDir == null || index == null) return;
+			int before = EntryCount;
+			foreach (var content in ContentFolders(Path.GetFullPath(Path.Combine(engineDir, "Sanctuary_Data", "Gamedata")))) IndexBundles(content);
+			if (EntryCount > before) Debug.Log($"Sanctuary gamedata: {EntryCount - before} more assets from {engineDir}");
 		}
 
 		static void Add(string path, Entry entry)
@@ -98,10 +135,11 @@ namespace Sanctuary
 			EntryCount++;
 		}
 
-		/// Reads every *.bundle.manifest under Gamedata (the Unity build's
+		/// Reads every *.bundle.manifest under a content folder (the Unity build's
 		/// own text manifests) into the index. No bundle is opened here.
 		static void IndexBundles(string gamedata)
 		{
+			if (!contentFolders.Add(gamedata)) return;
 			string[] manifests;
 			try { manifests = Directory.GetFiles(gamedata, "*.bundle.manifest", SearchOption.AllDirectories); }
 			catch (Exception ex) { Debug.LogError("Cannot list bundles in " + gamedata + "\n" + ex); return; }
@@ -112,7 +150,9 @@ namespace Sanctuary
 				// Dependencies are named "sanctuary/<path under the platform folder>";
 				// the platform folder is the one holding the build's root manifest
 				// ("Windows/Windows.manifest").
-				if (bundleRoot == null) bundleRoot = FindBundleRoot(Path.GetDirectoryName(file), gamedata);
+				string root = FindBundleRoot(Path.GetDirectoryName(file), gamedata);
+				string content = Path.GetFileName(gamedata);
+				if (root != null && !bundleRoots.ContainsKey(content)) bundleRoots[content] = root;
 				var assets = new List<string>();
 				var deps = new List<string>();
 				List<string> into = null;
@@ -135,12 +175,13 @@ namespace Sanctuary
 				}
 				catch (Exception ex) { Debug.LogError("Cannot read " + manifest + "\n" + ex); continue; }
 				if (assets.Count == 0) continue;
-				var bundle = new Bundle { File = file, Dependencies = deps.ToArray() };
+				var bundle = new Bundle { File = file, Dependencies = deps.ToArray(), Root = root };
 				bundles[file] = bundle;
 				foreach (var a in assets)
 				{
 					if (!a.StartsWith(BundleAssetPrefix, StringComparison.OrdinalIgnoreCase)) continue;
-					Add(a.Substring(BundleAssetPrefix.Length), new Entry { Bundle = bundle, Asset = a.ToLowerInvariant() });
+					int slash = a.IndexOf('/', BundleAssetPrefix.Length); // past the content folder's name
+					if (slash > 0) Add(a.Substring(slash + 1), new Entry { Bundle = bundle, Asset = a.ToLowerInvariant() });
 				}
 			}
 		}
@@ -166,6 +207,17 @@ namespace Sanctuary
 			return s;
 		}
 
+		/// The bundle a manifest means by "sanctuary/shaders/unit/unit.bundle":
+		/// the content folder's name, then the path under its platform folder.
+		static Bundle Dependency(Bundle of, string name, out string rel)
+		{
+			int slash = name.IndexOf('/');
+			rel = slash < 0 ? name : name.Substring(slash + 1);
+			string root = of.Root;
+			if (slash > 0 && bundleRoots.TryGetValue(name.Substring(0, slash), out var named)) root = named;
+			return root != null && bundles.TryGetValue(Path.Combine(root, rel.Replace('/', Path.DirectorySeparatorChar)), out var d) ? d : null;
+		}
+
 		static AssetBundle Open(Bundle b)
 		{
 			if (b.Loaded != null || b.Failed) return b.Loaded;
@@ -173,11 +225,8 @@ namespace Sanctuary
 			// the game's shader bundles: the editor draws with its own shaders.
 			foreach (var dep in b.Dependencies)
 			{
-				if (bundleRoot == null) break;
-				int slash = dep.IndexOf('/');
-				string rel = slash < 0 ? dep : dep.Substring(slash + 1);
-				if (rel.StartsWith("shaders", StringComparison.OrdinalIgnoreCase)) continue;
-				if (bundles.TryGetValue(Path.Combine(bundleRoot, rel.Replace('/', Path.DirectorySeparatorChar)), out var d)) Open(d);
+				var d = Dependency(b, dep, out string rel);
+				if (d != null && !rel.StartsWith("shaders", StringComparison.OrdinalIgnoreCase)) Open(d);
 			}
 			b.Loaded = AssetBundle.LoadFromFile(LongPath(b.File));
 			if (b.Loaded == null) { b.Failed = true; Debug.LogError("Cannot open game bundle " + b.File); }
@@ -192,10 +241,8 @@ namespace Sanctuary
 			if (!seen.Add(b)) return b.Loaded;
 			foreach (var dep in b.Dependencies)
 			{
-				if (bundleRoot == null) break;
-				int slash = dep.IndexOf('/');
-				string rel = slash < 0 ? dep : dep.Substring(slash + 1);
-				if (bundles.TryGetValue(Path.Combine(bundleRoot, rel.Replace('/', Path.DirectorySeparatorChar)), out var d)) OpenWithShaders(d, seen);
+				var d = Dependency(b, dep, out _);
+				if (d != null) OpenWithShaders(d, seen);
 			}
 			if (b.Loaded == null && !b.Failed)
 			{
@@ -309,6 +356,16 @@ namespace Sanctuary
 			return index.Keys;
 		}
 
+		/// The content folder a file comes from ("sanctuary" for the game's own,
+		/// in lower case), or null for a file in a .sanpack or no file.
+		public static string ContentOf(string path)
+		{
+			var asset = Find(path)?.Asset;
+			if (asset == null) return null;
+			int end = asset.IndexOf('/', BundleAssetPrefix.Length);
+			return end < 0 ? null : asset.Substring(BundleAssetPrefix.Length, end - BundleAssetPrefix.Length);
+		}
+
 		/// Stems that exist with the given extension (".santp", ...).
 		public static IEnumerable<string> StemsWithExtension(string ext)
 		{
@@ -328,6 +385,13 @@ namespace Sanctuary
 				var map = SanctuaryMapLoader.Folder;
 				string full = map == null ? null : Path.Combine(map.Directory, path.Substring(4));
 				return full != null && File.Exists(full) ? File.ReadAllBytes(full) : null;
+			}
+			// A map's own prop blueprints are plain files ("lua/maps/<map>/x.santp").
+			if (path.StartsWith("lua/", StringComparison.OrdinalIgnoreCase) && !path.Contains(".."))
+			{
+				foreach (var root in SanctuaryMapScript.Roots())
+					if (File.Exists(root + path.Substring(3))) return File.ReadAllBytes(root + path.Substring(3));
+				return null;
 			}
 			var entry = Find(path);
 			return entry == null ? null : ReadEntry(entry);

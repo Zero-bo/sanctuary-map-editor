@@ -2,7 +2,7 @@
 // SPOTS: [x %, y %, title, text, link]. Positions are over img/tab-map.jpg.
 window.SPOTS = [
   [15, 3, 'Menus', 'File, Edit, View, Tools, Symmetry, Help.', '#menus'],
-  [1.4, 38, 'Left rail', 'Map, Terrain, Textures and Markers open the inspector. Props, Sculpt and Generate open windows.', '#map'],
+  [1.4, 38, 'Left rail', 'Map, Terrain, Textures and Markers open the inspector. Props, Units, Sculpt and Generate open windows.', '#map'],
   [9, 30, 'Inspector', 'Settings for the picked rail item.', '#map'],
   [55.5, 3, 'Map name', 'And its playable size.', null],
   [76, 3, 'Toolbar', 'Overlays (Pathing, Points, Icons, FoW), then windows for lighting, tint, masks, decals, presets and terrain detail.', '#overlays'],

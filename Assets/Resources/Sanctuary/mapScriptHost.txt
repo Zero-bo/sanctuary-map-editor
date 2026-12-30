@@ -1,0 +1,431 @@
+-- Runs a map's Lua the way the game's host does (common/mapUtils.lua:
+-- <map>_data.lua, then script.lua), with stand-ins that only write down what
+-- would be placed. The editor puts "local CFG = {...}" in front of this text
+-- (SanctuaryMapScript.cs) and reads the returned lines.
+--
+-- Maps come from other people, so a script only sees what is listed in G
+-- below: no files (except .lua files under a lua root's maps/ and a few of
+-- the game's own pure helpers), no os, ffi, debug, load or bytecode, and a
+-- budget of steps and memory. The JIT is off because compiled traces don't
+-- call the counting hook the budget needs.
+local io_open, load, sethook, collect = io.open, load, debug.sethook, collectgarbage
+local pcall, error, type, tostring, tonumber, pairs, ipairs, next = pcall, error, type, tostring, tonumber, pairs, ipairs, next
+local setmetatable, getmetatable, rawget, rawset, select, unpack = setmetatable, getmetatable, rawget, rawset, select, unpack
+local concat, insert, sort = table.concat, table.insert, table.sort
+local find, gsub, format, rep, match, sub = string.find, string.gsub, string.format, string.rep, string.match, string.sub
+local sin, cos, floor, min, max = math.sin, math.cos, math.floor, math.min, math.max
+local co_create, co_resume, co_status, co_yield = coroutine.create, coroutine.resume, coroutine.status, coroutine.yield
+local bitlib = bit
+jit.off()
+
+local out, files, units, armyOrder = {}, {}, {}, {}
+local logged, waits, MaxUnits = 0, 0, 20000
+
+local function clean(s) return (gsub(tostring(s), "[%c]+", " ")) end
+local function log(kind, text)
+    logged = logged + 1
+    if logged <= 40 then out[#out + 1] = kind .. "\t" .. sub(clean(text), 1, 400) end
+end
+
+-- ---- stand-ins ------------------------------------------------------------
+
+-- A value that takes any use: calls, fields, arithmetic.
+local Any
+local anyMeta = {
+    __index = function() return Any() end,
+    __call = function() return Any() end,
+    __tostring = function() return "?" end,
+    __lt = function() return false end, __le = function() return false end,
+    __unm = function() return 0 end,
+    __concat = function(a, b) return (type(a) == "table" and "" or tostring(a)) .. (type(b) == "table" and "" or tostring(b)) end,
+}
+for _, op in ipairs({ "__add", "__sub", "__mul", "__div", "__mod", "__pow" }) do anyMeta[op] = function() return 0 end end
+function Any() return setmetatable({}, anyMeta) end
+
+-- The game's names: functions and classes start with a capital, data fields
+-- don't. An unknown capital name is a stand-in, an unknown field is nil, so
+-- tests such as "if army.civilian" keep working.
+local function loose(_, key)
+    if type(key) == "string" and find(key, "^%u") then return Any() end
+    return nil
+end
+
+local G = {}
+G._G = G
+for _, name in ipairs({ "ipairs", "pairs", "next", "select", "tonumber", "tostring", "type", "unpack", "error", "assert",
+    "setmetatable", "getmetatable", "rawget", "rawset", "rawequal", "pcall", "xpcall" }) do G[name] = _G[name] end
+string.dump = nil
+string.rep = function(s, n) if #tostring(s) * (tonumber(n) or 0) > 1e7 then error("string.rep: too long", 2) end return rep(s, n) end
+string.naturalLess = function(a, b)
+    local function key(s) return gsub(tostring(s), "%d+", function(d) return format("%012d", min(tonumber(d), 999999999999)) end) end
+    return (key(a)) < (key(b))
+end
+G.string = string
+local function copy(t, seen)
+    if type(t) ~= "table" then return t end
+    seen = seen or {}
+    if seen[t] then return seen[t] end
+    local r = {}
+    seen[t] = r
+    for k, v in next, t do r[copy(k, seen)] = copy(v, seen) end
+    return setmetatable(r, getmetatable(t))
+end
+local function merged(a, b)
+    local r = {}
+    for k, v in pairs(a or {}) do r[k] = v end
+    for k, v in pairs(b or {}) do r[k] = v end
+    return r
+end
+table.deepCopy, table.merged = copy, merged
+table.size = function(t) local n = 0 for _ in pairs(t) do n = n + 1 end return n end
+G.table = table
+math.clamp = function(v, a, b) return min(max(v, a), b) end
+math.round = function(v) return floor(v + 0.5) end
+G.math, G.bit, G.coroutine = math, bitlib, coroutine
+math.randomseed(1)
+
+G.IsHost, G.IsClient = true, false
+G.print = function(...) local t = {} for i = 1, select("#", ...) do t[i] = tostring((select(i, ...))) end log("L", concat(t, " ")) end
+G.Log = function(text) log("L", text) end
+G.Warn = function(text) log("W", text) end
+G.Error = function(text, level) error(tostring(text), (tonumber(level) or 1) + 1) end
+
+local C = {}
+C.float2 = function(x, y) return { x = x or 0, y = y or 0 } end
+C.float3 = function(x, y, z) return { x = x or 0, y = y or 0, z = z or 0 } end
+C.float4 = function(x, y, z, w) return { x = x or 0, y = y or 0, z = z or 0, w = w or 0 } end
+C.quaternion = function(v) return { value = v or C.float4(0, 0, 0, 1) } end
+G.EngineClasses = setmetatable(C, { __index = function() return function() return Any() end end })
+
+local E = {}
+E.Log, E.Warn, E.Error = G.Log, G.Warn, G.Warn
+E.GetTerrainHeightmapSize = function() return 0, { x = CFG.size, y = CFG.size } end
+-- Radians; turns about z, then x, then y, the engine's own order.
+E.EulerToQuaternion = function(e, _, result)
+    local x, y, z = (e.x or 0) / 2, (e.y or 0) / 2, (e.z or 0) / 2
+    local sx, cx, sy, cy, sz, cz = sin(x), cos(x), sin(y), cos(y), sin(z), cos(z)
+    local v = C.float4(cy * sx * cz + sy * cx * sz, sy * cx * cz - cy * sx * sz, cy * cx * sz - sy * sx * cz, cy * cx * cz + sy * sx * sz)
+    if type(result) == "table" then result.value = v return result end
+    return C.quaternion(v)
+end
+G.Engine = setmetatable(E, { __index = loose })
+
+-- ---- files ----------------------------------------------------------------
+
+local imported = {}
+local function source(path)
+    if type(path) ~= "string" then return nil end
+    path = gsub(gsub(path, "\\", "/"), "^/+", "")
+    if find(path, "..", 1, true) or find(path, ":", 1, true) or not find(path, "%.lua$") then return nil end
+    for _, root in ipairs(CFG.roots) do
+        local f = io_open(root .. "/" .. path, "rb")
+        if f then
+            local text = f:read("*a")
+            f:close()
+            files[#files + 1] = root .. "/" .. path
+            return (gsub(text, "^\239\187\191", ""))
+        end
+    end
+end
+
+-- As the game's Import: the file runs in a table of its own, which is returned.
+local function run(path)
+    if imported[path] then return imported[path] end
+    local text = source(path)
+    if not text then return nil end
+    local env = setmetatable({}, { __index = G })
+    imported[path] = env
+    local chunk, err = load(text, "@" .. path, "t", env)
+    if not chunk then error(err, 0) end
+    chunk()
+    return env
+end
+
+local Lobby = setmetatable({ ArmyToPlayer = {}, Players = {} }, { __index = loose })
+G.Import = function(path)
+    path = gsub(gsub(tostring(path), "\\", "/"), "^/+", "")
+    if path == "common/lobby.lua" then return Lobby end
+    if find(path, "^maps/") then return run(path) or error("Import: no file " .. path, 2) end
+    -- Helpers that only calculate can run as they are.
+    if find(path, "^common/utilities/math%dD%.lua$") or path == "common/colors.lua" then
+        local ok, env = pcall(run, path)
+        if ok and env then return setmetatable(env, { __index = function(_, k) local v = G[k] if v ~= nil then return v end return loose(nil, k) end }) end
+    end
+    return setmetatable({}, { __index = function(_, k) local v = rawget(G, k) if v ~= nil then return v end return loose(nil, k) end })
+end
+G.require = function(name) if name == "bit" then return bitlib end return G.Import(name) end
+
+-- ---- templates ------------------------------------------------------------
+
+local known = {}
+for _, id in ipairs(CFG.units) do known[id] = true end
+local templates = setmetatable({}, { __index = function(t, id)
+    if type(id) ~= "string" or not known[id] then return nil end
+    local tp = { general = { tpId = id } }
+    for _, root in ipairs(CFG.roots) do
+        local f = io_open(root .. "/common/units/unitsTemplates/" .. id .. "/" .. id .. ".santp", "rb")
+        if f then
+            local env = {}
+            local chunk = load(f:read("*a"), "@" .. id, "t", env)
+            f:close()
+            if chunk and pcall(chunk) and type(env.UnitTemplate) == "table" then tp = env.UnitTemplate end
+            break
+        end
+    end
+    tp.general = tp.general or {}
+    tp.general.tpId, tp.general.prefabID = id, { Value = 1 }
+    rawset(t, id, tp)
+    return tp
+end })
+G.__Templates = setmetatable({ Units = templates }, { __index = function() return Any() end })
+G.GetTemplate = function(id, kind) if kind == "Units" or known[id] then return templates[id] end return Any() end
+G.__Entities = { Units = {}, Props = {}, Shields = {}, Projectiles = {} }
+
+-- ---- armies ---------------------------------------------------------------
+
+local Armies = {}
+G.Armies = Armies
+local armyMethods = {}
+local function relate(kind) return function(self, other) if type(other) == "table" then self.relations[other] = kind end end end
+armyMethods.SetNeutral, armyMethods.SetAlly, armyMethods.SetEnemy = relate("neutral"), relate("ally"), relate("enemy")
+armyMethods.IsEnemy = function(self, o) return self.relations[o] == "enemy" end
+armyMethods.IsAlly = function(self, o) return self.relations[o] == "ally" end
+local armyMeta = { __index = function(_, k) return armyMethods[k] or loose(nil, k) end }
+local function newArmy(id, name, faction, civilian, options)
+    local army = setmetatable({
+        id = id, name = tostring(name), faction = faction, civilian = civilian or false, relations = {}, units = {},
+        economy = Any(), lobbyOptions = type(options) == "table" and options or {},
+    }, armyMeta)
+    Armies[id] = army
+    armyOrder[#armyOrder + 1] = army
+    return army
+end
+-- Every start taken, as in a full lobby, so scripted armies get the ids and
+-- colours they would have there.
+for i, name in ipairs(CFG.armies) do
+    local options = { armyID = i, playerName = name, faction = (i - 1) % 3 + 1, team = i, colorId = i, isEmptySlot = false }
+    newArmy(i, name, options.faction, false, options).player = true
+    Lobby.ArmyToPlayer[i] = options
+end
+G.CreateArmy = function(id, name, faction, civilian, _, _, options)
+    if type(id) ~= "number" then
+        id = #CFG.armies
+        while Armies[id] do id = id + 1 end
+    end
+    return newArmy(id, name, faction, civilian, options)
+end
+G.GetArmy = function(id) return Armies[id] end
+
+-- ---- placing --------------------------------------------------------------
+
+local function quat(q)
+    if type(q) ~= "table" then return 0, 0, 0, 1 end
+    local v = type(q.value) == "table" and q.value or q
+    local x, y, z, w = tonumber(v.x), tonumber(v.y), tonumber(v.z), tonumber(v.w)
+    if x and y and z and w then return x, y, z, w end
+    return 0, 0, 0, 1
+end
+
+local nextId = 0
+local function place(kind, army, id, position, orientation, groupName)
+    if #units >= MaxUnits then error("stopped after " .. MaxUnits .. " units", 0) end
+    local x, y, z = nil, 0, nil
+    if type(position) == "table" then x, y, z = tonumber(position.x), tonumber(position.y) or 0, tonumber(position.z) end
+    if not x or not z or x ~= x or z ~= z then error("no position for " .. tostring(id), 3) end
+    nextId = nextId + 1
+    local qx, qy, qz, qw = quat(orientation)
+    local unit = { kind = kind, tpId = tostring(id), x = x, y = y, z = z, qx = qx, qy = qy, qz = qz, qw = qw, group = groupName }
+    local methods = {}
+    methods.GetPosition = function() return C.float3(unit.x, unit.y, unit.z) end
+    methods.GetOrientation = function() return C.quaternion(C.float4(unit.qx, unit.qy, unit.qz, unit.qw)) end
+    methods.SetPosition = function(_, p) if type(p) == "table" and tonumber(p.x) and tonumber(p.z) then unit.x, unit.y, unit.z = tonumber(p.x), tonumber(p.y) or 0, tonumber(p.z) end end
+    methods.SetOrientation = function(_, q) unit.qx, unit.qy, unit.qz, unit.qw = quat(q) end
+    local gone = function() unit.gone = true end
+    methods.Destroy, methods.Kill, methods.Delete, methods.Remove = gone, gone, gone, gone
+    methods.CreateWreckage = function() return place("P", nil, unit.tpId .. "_Wreckage", unit, methods.GetOrientation()) end
+    unit.object = setmetatable({ id = { index = nextId }, tpId = unit.tpId, army = army, entityType = kind == "U" and "unit" or "prop", tp = templates[unit.tpId] },
+        { __index = function(_, k) return methods[k] or loose(nil, k) end })
+    unit.army = army
+    units[#units + 1] = unit
+    return unit.object
+end
+
+G.CreateUnit = function(armyId, id, position, orientation)
+    local army = Armies[armyId]
+    if not army then error("CreateUnit: no army " .. tostring(armyId), 2) end
+    if not known[id] then log("W", "CreateUnit: the game has no unit " .. tostring(id)) end
+    return place("U", army, id, position, orientation)
+end
+G.RemoveUnit = function(object) for _, u in ipairs(units) do if u.object == object then u.gone = true end end end
+G.RemoveProp = G.RemoveUnit
+G.CreateProp = function(id, position, orientation) return place("P", nil, id, position, orientation) end
+G.CreateWreckage = G.CreateProp
+
+-- ---- the map's own data (common/gameUtils.lua) ------------------------------
+
+local Data = CFG.map
+Data.groups = Data.groups or {}
+G.GameInfo = { MapData = Data, MapInfo = { name = CFG.name, dataName = CFG.name, size = { CFG.size, CFG.size } } }
+G.GetMarker = function(name, category, noError)
+    local marker
+    if category then
+        marker = Data.markers[category] and Data.markers[category].transforms[name]
+    else
+        for _, d in pairs(Data.markers) do marker = d.transforms[name] if marker then break end end
+    end
+    if not marker and not noError then error("GetMarker: no marker " .. tostring(name), 2) end
+    return marker
+end
+G.MarkerToPosition = function(name, category) return copy(G.GetMarker(name, category).position) end
+G.MarkerCategoryToPositions = function(category)
+    local names, positions = {}, {}
+    for name in pairs(Data.markers[category] and Data.markers[category].transforms or {}) do names[#names + 1] = name end
+    sort(names, string.naturalLess)
+    for i, name in ipairs(names) do positions[i] = copy(Data.markers[category].transforms[name].position) end
+    return positions
+end
+G.GetChain = function(name, noError) return Data.chains[name] or (not noError and error("GetChain: no chain " .. tostring(name), 2)) or nil end
+G.ChainToPositions = function(name)
+    local positions = {}
+    for _, m in ipairs(G.GetChain(name)) do positions[#positions + 1] = G.MarkerToPosition(m.name, m.type) end
+    return positions
+end
+G.GetArea = function(name, noError) return Data.areas[name] or (not noError and error("GetArea: no area " .. tostring(name), 2)) or nil end
+G.CreateArea = function(name, data) Data.areas[name] = data return name end
+G.CreateChain = function(name, data) Data.chains[name] = data return name end
+G.CreateGroup = function(name, data) Data.groups[name] = data return name end
+G.CreateMarker = function(name, data, category)
+    category = category or "Blank"
+    Data.markers[category] = Data.markers[category] or { resource = false, transforms = {} }
+    Data.markers[category].transforms[name] = data
+    return name
+end
+local function findGroup(name, groups)
+    if groups[name] then return groups[name] end
+    for _, g in pairs(groups) do local r = findGroup(name, g.groups or {}) if r then return r end end
+end
+local function findUnit(name, groups)
+    for _, g in pairs(groups) do
+        local r = g.units and g.units[name] or findUnit(name, g.groups or {})
+        if r then return r end
+    end
+end
+G.FindGroup = function(name, groups) return findGroup(name, groups or Data.groups) end
+G.FindUnit = function(name, groups) return findUnit(name, groups or Data.groups) end
+G.GetGroup = function(name, noError) return findGroup(name, Data.groups) or (not noError and error("GetGroup: no group " .. tostring(name), 2)) or nil end
+-- The game doesn't turn group units yet ("TODO: rotation"), so neither does this.
+G.SpawnSubGroup = function(army, node, result)
+    result = result or {}
+    for _, g in pairs(node.groups or {}) do G.SpawnSubGroup(army, g, result) end
+    for name, u in pairs(node.units or {}) do
+        local unit = G.CreateUnit(army, u.tpId, u.position)
+        unit.unitName = name
+        insert(result, unit)
+    end
+    return result
+end
+G.SpawnGroup = function(army, name, noError) local g = G.GetGroup(name, noError) if g then return G.SpawnSubGroup(army, g) end end
+G.SpawnGroupUnit = function(army, name)
+    local u = findUnit(name, Data.groups) or error("SpawnGroupUnit: no unit " .. tostring(name), 2)
+    return G.CreateUnit(army, u.tpId, u.position)
+end
+
+-- ---- threads: run up to their first wait, which is the start of the match ----
+
+local function start(fn, ...)
+    local thread = co_create(fn)
+    local ok, err = co_resume(thread, ...)
+    if not ok then return thread, err end
+    if co_status(thread) == "suspended" then waits = waits + 1 end
+    return thread
+end
+for _, name in ipairs({ "WaitSeconds", "WaitTicks", "WaitUntil", "WaitTickEnd" }) do G[name] = co_yield end
+G.NewThread = function(fn, ...)
+    local thread, err = start(fn, ...)
+    if err then log("E", err) end
+    return thread
+end
+G.ForkThread = G.NewThread
+G.KillThread = function() end
+G.IsThreadAlive = function(t) return type(t) == "thread" and co_status(t) ~= "dead" end
+
+setmetatable(G, { __index = loose })
+
+-- ---- run ------------------------------------------------------------------
+
+local ticks, running = 0, coroutine.running
+local main = running() -- nil, or a thread in builds with Lua 5.2 ways
+local function budget()
+    -- Only the map's code runs in a coroutine; this file's own never stops here.
+    if running() == main then return end
+    ticks = ticks + 1
+    local why = ticks > 1000 and "stopped: the script ran too long (an endless loop?)"
+        or collect("count") > 400 * 1024 and "stopped: the script used too much memory"
+    if why then
+        -- From now on at every instruction, so a pcall in a loop can't outlast it.
+        ticks = 1e9
+        sethook(budget, "", 1)
+        error(why, 0)
+    end
+end
+sethook(budget, "", 100000)
+local hasScript, hasData = false, false
+local function step(path, after)
+    local _, err = start(function()
+        local env = run(path)
+        if env and after then after(env) end
+    end)
+    if err then log("E", err) end
+    return imported[path] ~= nil
+end
+hasData = step("maps/" .. CFG.name .. "/" .. CFG.name .. "_data.lua", function(env)
+    local d = env.MapData
+    if type(d) ~= "table" then return end
+    for _, key in ipairs({ "areas", "chains", "markers", "groups" }) do if type(d[key]) == "table" then Data[key] = merged(Data[key], d[key]) end end
+end)
+hasScript = step("maps/" .. CFG.name .. "/script.lua")
+sethook()
+
+-- ---- report ---------------------------------------------------------------
+
+do
+    local ok, env = pcall(run, "common/colors.lua")
+    for _, c in ipairs(ok and env and type(env.ArmyColors) == "table" and env.ArmyColors or {}) do
+        out[#out + 1] = concat({ "C", tostring(c.x), tostring(c.y), tostring(c.z) }, "\t")
+    end
+end
+local index = {}
+for i, army in ipairs(armyOrder) do
+    index[army] = i
+    -- How it stands to the players: hostile if it is to any of them.
+    local relation = "unset"
+    for _, other in ipairs(armyOrder) do
+        if other.player and other ~= army then
+            local r = army.relations[other] or other.relations[army]
+            if r == "enemy" or (r and relation == "unset") then relation = r end
+        end
+    end
+    out[#out + 1] = concat({ "A", i, clean(army.name), tostring(tonumber(army.lobbyOptions.colorId) or army.id), army.player and "player" or relation }, "\t")
+end
+local function number(v) return format("%.5f", v) end
+local function report(u, army)
+    out[#out + 1] = concat({ u.kind or "U", clean(u.tpId), number(u.x), number(u.y), number(u.z), number(u.qx), number(u.qy), number(u.qz), number(u.qw), army, clean(u.group or "") }, "\t")
+end
+for _, u in ipairs(units) do if not u.gone then report(u, u.army and index[u.army] or 0) end end
+-- Units stored in the map's groups, which only show up when a script spawns them.
+local stored = 0
+local function groupUnits(name, group, depth)
+    if type(group) ~= "table" or depth > 20 then return end
+    for _, u in pairs(type(group.units) == "table" and group.units or {}) do
+        local p = type(u) == "table" and u.position
+        if type(p) == "table" and tonumber(p.x) and tonumber(p.z) and stored < MaxUnits then
+            stored = stored + 1
+            report({ kind = "G", tpId = u.tpId, x = tonumber(p.x), y = tonumber(p.y) or 0, z = tonumber(p.z), qx = 0, qy = 0, qz = 0, qw = 1, group = name }, 0)
+        end
+    end
+    for n, g in pairs(type(group.groups) == "table" and group.groups or {}) do groupUnits(n, g, depth + 1) end
+end
+for name, group in pairs(Data.groups) do groupUnits(name, group, 0) end
+for _, f in ipairs(files) do out[#out + 1] = "F\t" .. clean(f) end
+out[#out + 1] = concat({ "S", hasScript and 1 or 0, hasData and 1 or 0, waits }, "\t")
+return concat(out, "\n")
