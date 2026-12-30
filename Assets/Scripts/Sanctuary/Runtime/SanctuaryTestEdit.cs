@@ -202,6 +202,32 @@ namespace Sanctuary
 			CameraControler.FocusCamera(world, Quaternion.Euler(-55, 0, 0), 70);
 		}
 
+		/// -testowntexture <layer> <stem>: with the texture brush on, opens the
+		/// Units panel (which must put the brush away), then gives the layer the
+		/// texture as the picker does, checks undo, and opens the picker.
+		public static void ApplyOwnTexture(int layer, string stem)
+		{
+			if (!SanctuaryMapLoader.IsActive) return;
+			void Report(string what, bool ok) => Debug.Log($"Sanctuary test own texture: {(ok ? "PASS" : "FAIL")} {what}");
+			var edit = MapLuaParser.Current.EditMenu;
+			edit.ButtonFunction("Textures");
+			int before = edit.GetCategoryId();
+			SanctuaryUnitsPanel.Toggle();
+			Report($"opening Units leaves the brush (category {before} -> {edit.GetCategoryId()})", before == 2 && edit.GetCategoryId() == 0 && SanctuaryUnitsPanel.IsOpen);
+			SanctuaryUnitsPanel.Toggle();
+			string Json() => SanctuaryMapLoader.Folder.Map.StratumLayers[layer].ToString();
+			string was = Json();
+			UndoHistory.HistorySanctuaryState.Register(() => SanctuaryLayers.Snapshot(layer));
+			SanctuaryLayers.SetTexture(layer, stem);
+			string now = Json();
+			Undo.Current.DoUndo();
+			Report("undo puts the layer back", Json() == was && now != was);
+			Undo.Current.DoRedo();
+			Report("redo sets it again", Json() == now);
+			Debug.Log("Sanctuary test own texture: listed in " + string.Join(", ", SanctuaryLayers.Albedos().Where(k => k.Value.Contains(stem)).Select(k => k.Key)) + "; tint " + SanctuaryLayers.GetTint(layer).ToString("0.0000"));
+			SanctuaryTexturePicker.Open(layer);
+		}
+
 		/// -testpreset <text>: the first texture preset whose name contains
 		/// the text, applied as the Presets window's Apply button does.
 		public static void ApplyPreset(string text)

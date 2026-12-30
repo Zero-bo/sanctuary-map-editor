@@ -138,6 +138,7 @@ public partial class MapLuaParser : MonoBehaviour
 						else if (v.StartsWith("mask") && int.TryParse(v.Substring(4), out int st)) { ms.TerrainMaterial.SetInteger("_SelectedStratum", st); ms.ToggleMaskView(true); }
 					}
 				if (Args[i] == "-toolbarwindow" && i + 1 < Args.Length) Sanctuary.SanctuaryToolbar.OpenWindow(Args[i + 1]);
+				if (Args[i] == "-testowntexture" && i + 2 < Args.Length && int.TryParse(Args[i + 1], out int ownLayer)) Sanctuary.SanctuaryTestEdit.ApplyOwnTexture(ownLayer, Args[i + 2]);
 				if (Args[i] == "-testpreset" && i + 1 < Args.Length) Sanctuary.SanctuaryTestEdit.ApplyPreset(Args[i + 1]);
 			if (Args[i] == "-quit") quit = true;
 		}

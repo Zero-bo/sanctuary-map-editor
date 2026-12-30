@@ -15,13 +15,21 @@ namespace Sanctuary
 	public static class SanctuaryLayers
 	{
 		/// The game's stratum albedos, "Environment/<biome>/Stratum/<name>_albedo",
-		/// grouped by biome folder.
+		/// grouped by biome folder, then those of other content folders (maps'
+		/// and mods' own), grouped as "Own: <folder>".
 		public static SortedDictionary<string, List<string>> Albedos()
 		{
 			var by = new SortedDictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
 			foreach (var stem in SanGamedata.Stems())
 			{
 				if (!stem.EndsWith("_albedo", StringComparison.OrdinalIgnoreCase)) continue;
+				string own = OwnContent(stem);
+				if (own != null)
+				{
+					if (!by.TryGetValue("Own: " + own, out var mine)) by["Own: " + own] = mine = new List<string>();
+					mine.Add(stem);
+					continue;
+				}
 				var parts = stem.Split('/');
 				if (parts.Length < 4 || !parts[0].Equals("Environment", StringComparison.OrdinalIgnoreCase)
 					|| !parts[2].Equals("Stratum", StringComparison.OrdinalIgnoreCase)) continue;
@@ -30,6 +38,40 @@ namespace Sanctuary
 			}
 			foreach (var l in by.Values) l.Sort(StringComparer.OrdinalIgnoreCase);
 			return by;
+		}
+
+		/// The content folder a texture comes from when it isn't the game's own, or null.
+		static string OwnContent(string stem)
+		{
+			string content = SanGamedata.ContentOf(SanGamedata.TexturePath(stem));
+			return content == null || content == "sanctuary" ? null : content;
+		}
+
+		/// The path to write in a map for a texture: the game's own by
+		/// MapTextureExtension, others by the name their file really has.
+		static string MapPath(string stem) =>
+			OwnContent(stem) != null ? SanGamedata.TexturePath(stem) : stem + MapTextureExtension;
+
+		/// A texture's average colour in linear light, or null.
+		static Color? Average(string path)
+		{
+			var small = string.IsNullOrEmpty(path) ? null : SanGamedata.LoadPreview(path, 64, 64);
+			if (small == null) return null;
+			var sum = Color.clear;
+			var px = small.GetPixels();
+			foreach (var p in px) sum += p.linear;
+			UnityEngine.Object.Destroy(small);
+			return sum / px.Length;
+		}
+
+		/// The tint that gives a layer the same average colour with another
+		/// texture as it has now, or null when that can't be worked out.
+		static Color? SameColourTint(Color tint, string oldPath, string newPath)
+		{
+			var a = Average(oldPath);
+			var b = Average(newPath);
+			if (a == null || b == null || b.Value.r <= 0 || b.Value.g <= 0 || b.Value.b <= 0) return null;
+			return new Color(tint.r * a.Value.r / b.Value.r, tint.g * a.Value.g / b.Value.g, tint.b * a.Value.b / b.Value.b, tint.a);
 		}
 
 		static Dictionary<string, Color> knownTints;
@@ -86,7 +128,7 @@ namespace Sanctuary
 		{
 			string baseStem = albedoStem.Substring(0, albedoStem.Length - "_albedo".Length);
 			foreach (var s in suffixes)
-				if (SanGamedata.Exists(baseStem + s)) return baseStem + s + MapTextureExtension;
+				if (SanGamedata.Exists(baseStem + s)) return MapPath(baseStem + s);
 			return null;
 		}
 
@@ -122,13 +164,17 @@ namespace Sanctuary
 
 		/// Gives layer `i` (0 = base, 1-8) the game texture `albedoStem`, with
 		/// its normal and mask siblings when the pack has them, and the tint
-		/// the shipped maps use for it (else the layer keeps its tint).
+		/// the shipped maps use for it (else the layer keeps its tint). A map's
+		/// or mod's own texture gets the tint that keeps the layer's colour.
 		public static void SetTexture(int i, string albedoStem)
 		{
 			var ed = MapScene.Current;
 			var layer = Layer(i);
 			if (layer == null) return;
-			string albedo = albedoStem + MapTextureExtension;
+			string albedo = MapPath(albedoStem);
+			var tint = OwnContent(albedoStem) != null
+				? SameColourTint(GetTint(i), (layer["albedo"] as JObject)?.Value<string>("path"), albedo)
+				: KnownTint(albedoStem);
 			SetPath(layer, "albedo", albedo);
 			// A missing sibling clears the slot rather than keeping the old
 			// texture's: another texture's mask (and its remap) on this one
@@ -139,7 +185,6 @@ namespace Sanctuary
 			SetPath(layer, "mask", mask ?? "");
 			layer["maskRemapMin"] = new JObject { ["x"] = 0.0, ["y"] = 0.0, ["z"] = 0.0, ["w"] = 0.0 };
 			layer["maskRemapMax"] = new JObject { ["x"] = 1.0, ["y"] = 1.0, ["z"] = 1.0, ["w"] = 1.0 };
-			var tint = KnownTint(albedoStem);
 			if (tint.HasValue) SetTintJson(layer, tint.Value);
 
 			ed.Textures[i].AlbedoPath = albedo;
@@ -294,12 +339,11 @@ namespace Sanctuary
 
 		void Draw(int id)
 		{
-			GUILayout.BeginHorizontal();
-			foreach (var b in albedos.Keys)
-				if (GUILayout.Toggle(b == biome, b.Replace('_', ' '), "Button")) biome = b;
-			GUILayout.EndHorizontal();
+			var biomes = albedos.Keys.ToArray();
+			int picked = SanctuaryTheme.Chips(Array.IndexOf(biomes, biome), biomes.Select(b => b.Replace('_', ' ')).ToArray(), window.width - 40);
+			if (picked >= 0) biome = biomes[picked];
 
-			scroll = GUILayout.BeginScrollView(scroll, GUILayout.Height(440));
+			scroll = GUILayout.BeginScrollView(scroll);
 			if (biome != null && albedos.TryGetValue(biome, out var list))
 			{
 				const int perRow = 4;

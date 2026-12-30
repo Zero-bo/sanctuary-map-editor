@@ -100,7 +100,9 @@ export the heightmap here as a 16-bit PNG, `.raw` or `.r16`.
 A map has nine texture layers. Each one paints over the layers before it.
 
 - Pick a layer and paint it on with the brush.
-- Click a layer's texture to swap it for another one.
+- Click a layer's texture to swap it for another one. Textures that a map or
+  mod brings itself are listed as **Own**, and keep the layer's colour. Everyone
+  who plays the map needs them too.
 - Use the arrows to reorder layers. What you've painted moves with them.
 
 ### Markers
